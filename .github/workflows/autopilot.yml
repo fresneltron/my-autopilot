@@ -18,6 +18,7 @@ concurrency:
 jobs:
   autopilot:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     if: ${{ github.event_name != 'issues' || !contains(github.event.issue.labels.*.name, 'autopilot-failed') }}
 
     steps:
@@ -48,6 +49,4 @@ jobs:
           GEMINI_MODEL: ${{ vars.GEMINI_MODEL || 'gemini-flash-latest' }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GITHUB_REPOSITORY: ${{ github.repository }}
-          GITHUB_EVENT_NAME: ${{ github.event_name }}
-          GITHUB_EVENT_PATH: ${{ github.event_path }}
         run: python autopilot/agent.py
