@@ -1,4 +1,3 @@
-import json
 import os
 import subprocess
 import sys
@@ -16,6 +15,7 @@ from tools import (
     execute_pytest,
     list_files,
     read_file,
+    run_python_script,
     run_tests_tool,
     write_file,
 )
@@ -23,6 +23,18 @@ from tools import (
 MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
 DEV_BRANCH = "autopilot-dev"
 MAX_FIX_ATTEMPTS = 3
+
+HACKATHON_CONTEXT = (
+    "Hackathon context: Predictive Maintenance on industrial sensor data.\n"
+    "Targets: risk_7d (0..1, scored by Average Precision) and fault_type (scored by Macro-F1 on faulty rows).\n"
+    "Strict rules:\n"
+    "- NO future data leakage: features for day t may ONLY use data <= day t. Never normalize across the full dataset including test.\n"
+    "- NO overfitting to asset_id (~20% of test assets are unseen): do not pass raw asset_id to the model.\n"
+    "- Use rolling trends (7d, 14d), deviations relative to load and ambient temperature, and 'days since last repair'.\n"
+    "- Inference & demo explanations (RU + KK) must run 100% locally with NO external API calls.\n"
+    "- predictions.csv must pass validate.py and beat baseline in evaluate.py.\n"
+    "- Never commit files larger than 25 MB."
+)
 
 
 def run_git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -40,7 +52,6 @@ def call_llm(
     system_instruction: str,
     declarations: list[dict[str, Any]],
 ) -> types.GenerateContentResponse:
-    """Вызов Gemini через официальный google-genai SDK с повторами при 429/503."""
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
         tools=[types.Tool(function_declarations=declarations)],
@@ -77,19 +88,24 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> str:
         return write_file(args["path"], args["content"])
     if name == "delete_file":
         return delete_file(args["path"])
+    if name == "run_python":
+        return run_python_script(args["script"], args.get("args", ""))
     if name == "run_tests":
         return run_tests_tool(args.get("args", ""))
     return f"Error: unknown tool '{name}'"
 
 
 def run_evaluator(client: genai.Client, gh: GitHubClient) -> None:
-    print("[Evaluator] No open issues found. Analyzing repository for improvements...")
+    print("[Evaluator] No open issues found. Analyzing repository & metrics...")
+    prepare_dev_branch()
+
     system_instruction = (
-        "You are an autonomous Principal Software Engineer (Evaluator/Critic). "
-        "Inspect the repository using list_files and read_file, find the most valuable "
-        "realistic improvement (e.g., missing unit tests, bug fix, input validation, "
-        "refactoring, edge-case handling, or small useful feature), and submit it by "
-        "calling `propose_issue`. Do not propose trivial formatting-only changes."
+        "You are an autonomous Kaggle Grandmaster & Principal ML Engineer (Evaluator/Critic).\n"
+        f"{HACKATHON_CONTEXT}\n\n"
+        "Inspect the repository (list_files, read_file) and optionally run evaluate.py via run_python "
+        "to check current validation metrics. Then propose ONE concrete, high-impact improvement "
+        "(e.g. new lag/rolling/ratio features, class imbalance handling, probability calibration, "
+        "better bilingual RU+KZ engineer demo UX, or unit tests for leakage prevention) via `propose_issue`."
     )
     contents: list[types.Content] = [
         types.Content(
@@ -97,8 +113,8 @@ def run_evaluator(client: genai.Client, gh: GitHubClient) -> None:
             parts=[
                 types.Part.from_text(
                     text=(
-                        "Analyze the current repository and propose ONE concrete, "
-                        "self-contained engineering task that can be implemented and verified with pytest."
+                        "Inspect the current solution on branch autopilot-dev and propose ONE "
+                        "high-impact ML or demo improvement as a GitHub Issue."
                     )
                 )
             ],
@@ -110,9 +126,7 @@ def run_evaluator(client: genai.Client, gh: GitHubClient) -> None:
         if not resp.candidates or not resp.candidates[0].content:
             break
 
-        model_content = resp.candidates[0].content
-        contents.append(model_content)
-
+        contents.append(resp.candidates[0].content)
         if not resp.function_calls:
             break
 
@@ -175,8 +189,7 @@ def _run_coder_turns(
         if not resp.candidates or not resp.candidates[0].content:
             break
 
-        model_content = resp.candidates[0].content
-        contents.append(model_content)
+        contents.append(resp.candidates[0].content)
         if resp.text:
             last_text = resp.text
 
@@ -208,14 +221,13 @@ def run_coder(client: genai.Client, gh: GitHubClient, issue: dict[str, Any]) -> 
     base_commit = prepare_dev_branch()
 
     system_instruction = (
-        "You are an autonomous Senior Python Developer (Coder). "
-        "Your goal is to resolve the given GitHub Issue in the repository.\n"
-        "Rules:\n"
-        "1. Inspect the codebase with `list_files` and `read_file` first.\n"
-        "2. Implement clean, minimal, well-tested changes using `write_file`.\n"
-        "3. Write or update pytest unit tests covering your changes.\n"
-        "4. Run `run_tests` to verify everything passes.\n"
-        "5. Do not modify `.github/` or `autopilot/` unless explicitly asked in the issue."
+        "You are an autonomous Senior ML Engineer & Python Developer (Coder).\n"
+        f"{HACKATHON_CONTEXT}\n\n"
+        "Workflow:\n"
+        "1. Inspect files with `list_files` and `read_file` first (check CSV headers, baseline/, evaluate.py, validate.py).\n"
+        "2. Implement clean, modular code using `write_file`.\n"
+        "3. Run training/validation scripts via `run_python` and write unit tests.\n"
+        "4. Always verify with `run_tests` (pytest) before finishing."
     )
 
     contents: list[types.Content] = [
@@ -226,14 +238,14 @@ def run_coder(client: genai.Client, gh: GitHubClient, issue: dict[str, Any]) -> 
                     text=(
                         f"GitHub Issue #{issue_num}: {issue_title}\n\n"
                         f"Description:\n{issue_body}\n\n"
-                        "Please implement the solution and verify with pytest."
+                        "Implement this step completely and verify with scripts and pytest."
                     )
                 )
             ],
         )
     ]
 
-    summary = _run_coder_turns(client, contents, system_instruction, max_turns=15)
+    summary = _run_coder_turns(client, contents, system_instruction, max_turns=20)
 
     exit_code, test_output = execute_pytest("-q")
     passed = exit_code in (0, 5)
@@ -249,7 +261,7 @@ def run_coder(client: genai.Client, gh: GitHubClient, issue: dict[str, Any]) -> 
                             text=(
                                 f"Tests failed (attempt {attempt}/{MAX_FIX_ATTEMPTS}) with exit code {exit_code}.\n"
                                 f"Pytest output:\n```\n{test_output}\n```\n"
-                                "Analyze the failure, fix the code or tests using `write_file`, and re-run `run_tests`."
+                                "Analyze the failure, fix the code/tests using `write_file`, and verify."
                             )
                         )
                     ],
@@ -282,7 +294,6 @@ def run_coder(client: genai.Client, gh: GitHubClient, issue: dict[str, Any]) -> 
             issue_num,
             (
                 "### ℹ️ Изменения не внесены\n\n"
-                "Агент проанализировал задачу, но не изменил ни одного файла.\n\n"
                 f"{summary}"
             ),
         )
@@ -313,38 +324,23 @@ def run_coder(client: genai.Client, gh: GitHubClient, issue: dict[str, Any]) -> 
     print(f"[Coder] Successfully resolved and closed issue #{issue_num} ({commit_sha}).")
 
 
-def select_target_issue(gh: GitHubClient) -> dict[str, Any] | None:
-    event_name = os.environ.get("GITHUB_EVENT_NAME", "")
-    event_path = os.environ.get("GITHUB_EVENT_PATH", "")
-
-    if event_name == "issues" and event_path and os.path.exists(event_path):
-        with open(event_path, encoding="utf-8") as f:
-            payload = json.load(f)
-        issue = payload.get("issue")
-        if issue and issue.get("state") == "open":
-            return gh.get_issue(issue["number"])
-
-    open_issues = gh.get_open_issues()
-    return open_issues[0] if open_issues else None
-
-
 def main() -> None:
     api_key = os.environ.get("GEMINI_API_KEY")
     if not api_key:
         raise RuntimeError("GEMINI_API_KEY environment variable is not set.")
 
-    # v1beta обязателен для алиасов вроде gemini-flash-latest в новых версиях google-genai
     client = genai.Client(
         api_key=api_key,
         http_options=types.HttpOptions(api_version="v1beta"),
     )
     gh = GitHubClient()
 
-    target_issue = select_target_issue(gh)
-    if target_issue is None:
+    # Всегда берём самое старое открытое Issue по порядку создания
+    open_issues = gh.get_open_issues()
+    if not open_issues:
         run_evaluator(client, gh)
     else:
-        run_coder(client, gh, target_issue)
+        run_coder(client, gh, open_issues[0])
 
 
 if __name__ == "__main__":
