@@ -20,7 +20,20 @@ from tools import (
     write_file,
 )
 
-MODEL_NAME = os.environ.get("GEMINI_MODEL", "gemini-flash-latest")
+PRIMARY_MODEL = os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen")
+CANDIDATE_MODELS = list(
+    dict.fromkeys(
+        [
+            PRIMARY_MODEL,
+            "gemini-4-hydrogen",
+            "gemini-3.8-flash",
+            "gemini-4-argon",
+            "gemini-flash-latest",
+        ]
+    )
+)
+ACTIVE_MODEL = CANDIDATE_MODELS[0]
+
 DEV_BRANCH = "autopilot-dev"
 MAX_FIX_ATTEMPTS = 3
 
@@ -52,27 +65,44 @@ def call_llm(
     system_instruction: str,
     declarations: list[dict[str, Any]],
 ) -> types.GenerateContentResponse:
+    """Вызов Gemini с авто-переключением на запасные модели при 503/429."""
+    global ACTIVE_MODEL
     config = types.GenerateContentConfig(
         system_instruction=system_instruction,
         tools=[types.Tool(function_declarations=declarations)],
-        temperature=0.2,
     )
-    delay = 5
-    for attempt in range(5):
-        try:
-            return client.models.generate_content(
-                model=MODEL_NAME,
-                contents=contents,
-                config=config,
-            )
-        except errors.APIError as exc:
-            if exc.code in (429, 500, 503) and attempt < 4:
-                print(f"[LLM] Rate limit/transient error ({exc.code}), retrying in {delay}s...")
-                time.sleep(delay)
-                delay *= 2
-            else:
-                raise
-    raise RuntimeError("Unreachable")
+
+    models_to_try = [ACTIVE_MODEL] + [m for m in CANDIDATE_MODELS if m != ACTIVE_MODEL]
+    last_exc: Exception | None = None
+
+    for model_name in models_to_try:
+        delay = 5
+        for attempt in range(3):
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                )
+                ACTIVE_MODEL = model_name
+                return resp
+            except errors.APIError as exc:
+                last_exc = exc
+                if exc.code == 404:
+                    print(f"[LLM] Model {model_name} unavailable (404), trying next...")
+                    break
+                if exc.code in (429, 500, 503):
+                    if attempt < 2:
+                        print(f"[LLM] {model_name} error ({exc.code}), retrying in {delay}s...")
+                        time.sleep(delay)
+                        delay *= 2
+                    else:
+                        print(f"[LLM] {model_name} still busy ({exc.code}), switching model...")
+                else:
+                    raise
+
+    assert last_exc is not None
+    raise last_exc
 
 
 def _dispatch_tool(name: str, args: dict[str, Any]) -> str:
@@ -313,7 +343,7 @@ def run_coder(client: genai.Client, gh: GitHubClient, issue: dict[str, Any]) -> 
             f"### ✅ Задача выполнена автономным агентом\n\n"
             f"- **Ветка:** `{DEV_BRANCH}`\n"
             f"- **Коммит:** `{commit_sha}`\n"
-            f"- **Модель:** `{MODEL_NAME}`\n\n"
+            f"- **Модель:** `{ACTIVE_MODEL}`\n\n"
             f"**Изменённые файлы:**\n```text\n{changed_files}\n```\n\n"
             f"**Результат тестов (`pytest` exit code {exit_code}):**\n"
             f"```text\n{test_output}\n```\n\n"
@@ -335,7 +365,6 @@ def main() -> None:
     )
     gh = GitHubClient()
 
-    # Всегда берём самое старое открытое Issue по порядку создания
     open_issues = gh.get_open_issues()
     if not open_issues:
         run_evaluator(client, gh)
