@@ -259,6 +259,7 @@ def run_evaluator(rotator: ModelRotator, gh: GitHubClient) -> None:
                 )
                 created = gh.create_issue(title, body, labels=["autopilot-generated"])
                 print(f"[Evaluator] Created issue #{created['number']}: {title}")
+                run_coder(rotator, gh, created)
                 return
 
             print(f"[Tool] {fc.name}")
@@ -434,11 +435,29 @@ def main() -> None:
     rotator = ModelRotator(clients)
     gh = GitHubClient()
 
-    open_issues = gh.get_open_issues()
-    if not open_issues:
-        run_evaluator(rotator, gh)
-    else:
-        run_coder(rotator, gh, open_issues[0])
+    start_ts = time.monotonic()
+    max_seconds = 10 * 60
+    max_iterations = 3
+
+    for iteration in range(1, max_iterations + 1):
+        elapsed = time.monotonic() - start_ts
+        if iteration > 1 and elapsed >= max_seconds:
+            print(f"[Loop] Time budget reached ({elapsed:.0f}s), stopping cleanly.")
+            break
+
+        print(f"\n[Loop] Iteration {iteration}/{max_iterations} (elapsed {elapsed:.0f}s)")
+        open_issues = gh.get_open_issues()
+        if not open_issues:
+            run_evaluator(rotator, gh)
+        else:
+            prev_num = open_issues[0]["number"]
+            run_coder(rotator, gh, open_issues[0])
+            still_open = [i["number"] for i in gh.get_open_issues()]
+            if prev_num in still_open:
+                print(f"[Loop] Issue #{prev_num} remained open, pausing loop.")
+                break
+
+        time.sleep(5)
 
 
 if __name__ == "__main__":
