@@ -179,10 +179,11 @@ def run_evaluator(client: genai.Client, gh: GitHubClient) -> None:
                 types.Part.from_function_response(
                     name=fc.name,
                     response={"result": result},
+                    id=getattr(fc, "id", None),
                 )
             )
 
-        contents.append(types.Content(role="tool", parts=tool_parts))
+        contents.append(types.Content(role="user", parts=tool_parts))
 
     print("[Evaluator] Finished without proposing an issue.")
 
@@ -235,10 +236,11 @@ def _run_coder_turns(
                 types.Part.from_function_response(
                     name=fc.name,
                     response={"result": result},
+                    id=getattr(fc, "id", None),
                 )
             )
 
-        contents.append(types.Content(role="tool", parts=tool_parts))
+        contents.append(types.Content(role="user", parts=tool_parts))
     return last_text
 
 
