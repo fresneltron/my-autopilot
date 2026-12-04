@@ -194,9 +194,9 @@ def prepare_dev_branch() -> str:
         "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{DEV_BRANCH}", check=False
     )
     if remote_check.returncode == 0:
-        run_git("checkout", "-B", DEV_BRANCH, f"origin/{DEV_BRANCH}")
+        run_git("checkout", "-f", "-B", DEV_BRANCH, f"origin/{DEV_BRANCH}")
     else:
-        run_git("checkout", "-B", DEV_BRANCH)
+        run_git("checkout", "-f", "-B", DEV_BRANCH)
     base_commit = run_git("rev-parse", "HEAD").stdout.strip()
     print(f"[Git] On branch {DEV_BRANCH} at {base_commit[:8]}")
     return base_commit
