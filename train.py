@@ -70,15 +70,18 @@ def main() -> None:
     y_bin_val = (val_labels["fault_7d"] != "healthy").astype(int)
     y_mult_val = val_labels["fault_7d"].map(code_to_int).astype(int)
 
-    print("Training LightGBM Binary Model (risk_7d)...")
+    print("Training LightGBM Binary Model (risk_7d) with optimized tuning...")
     bin_params = {
         "objective": "binary",
         "metric": "average_precision",
         "boosting_type": "gbdt",
-        "n_estimators": 800,
-        "learning_rate": 0.03,
-        "num_leaves": 31,
-        "max_depth": 6,
+        "n_estimators": 1200,
+        "learning_rate": 0.025,
+        "num_leaves": 63,
+        "max_depth": 7,
+        "min_child_samples": 20,
+        "subsample": 0.8,
+        "colsample_bytree": 0.8,
         "scale_pos_weight": pos_weight,
         "random_state": 42,
         "n_jobs": -1,
@@ -90,14 +93,14 @@ def main() -> None:
         X_train,
         y_bin_train,
         eval_set=[(X_val, y_bin_val)],
-        callbacks=[lgb.early_stopping(50, verbose=False)],
+        callbacks=[lgb.early_stopping(60, verbose=False)],
     )
 
     val_risk = model_bin.predict_proba(X_val)[:, 1]
     val_ap = average_precision_score(y_bin_val, val_risk)
     print(f"Validation AP (risk_7d): {val_ap:.6f}")
 
-    print("Training LightGBM Multiclass Model (fault_7d)...")
+    print("Training LightGBM Multiclass Model (fault_7d) with optimized tuning...")
     class_counts = y_mult_train.value_counts().to_dict()
     total_samples = len(y_mult_train)
     n_classes = len(CODES)
@@ -114,10 +117,13 @@ def main() -> None:
         "num_class": n_classes,
         "metric": "multi_logloss",
         "boosting_type": "gbdt",
-        "n_estimators": 800,
-        "learning_rate": 0.03,
-        "num_leaves": 31,
-        "max_depth": 6,
+        "n_estimators": 1200,
+        "learning_rate": 0.025,
+        "num_leaves": 63,
+        "max_depth": 7,
+        "min_child_samples": 20,
+        "subsample": 0.8,
+        "colsample_bytree": 0.8,
         "random_state": 42,
         "n_jobs": -1,
         "verbose": -1,
@@ -129,7 +135,7 @@ def main() -> None:
         y_mult_train,
         sample_weight=sample_weights_train,
         eval_set=[(X_val, y_mult_val)],
-        callbacks=[lgb.early_stopping(50, verbose=False)],
+        callbacks=[lgb.early_stopping(60, verbose=False)],
     )
 
     val_mult_proba = model_mult.predict_proba(X_val)
@@ -150,8 +156,10 @@ def main() -> None:
     val_metrics = evaluate_predictions(val_labels, val_preds_df, seen_mask=pd.Series(split.val_seen_mask, index=split.val_idx))
     print("\n=== Model Validation Metrics ===")
     print(f"AP: {val_metrics['ap']:.6f} | Macro-F1: {val_metrics['macro_f1']:.6f}")
-    print(f"Seen AP: {val_metrics['seen_ap']:.6f} | Seen Macro-F1: {val_metrics['seen_macro_f1']:.6f}")
-    print(f"Unseen AP: {val_metrics['unseen_ap']:.6f} | Unseen Macro-F1: {val_metrics['unseen_macro_f1']:.6f}")
+    if "seen_ap" in val_metrics:
+        print(f"Seen AP: {val_metrics['seen_ap']:.6f} | Seen Macro-F1: {val_metrics['seen_macro_f1']:.6f}")
+    if "unseen_ap" in val_metrics:
+        print(f"Unseen AP: {val_metrics['unseen_ap']:.6f} | Unseen Macro-F1: {val_metrics['unseen_macro_f1']:.6f}")
     print("Per-class F1:", val_metrics["per_class_f1"])
 
     # 4. Generate predictions for test.csv

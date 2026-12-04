@@ -43,6 +43,12 @@ ROLLING_SENSORS: List[str] = [
     "coupling_temp_c",
 ]
 
+EMA_SENSORS: List[str] = [
+    "vibration_mean_mm_s",
+    "bearing_temp_mean_c",
+    "current_a",
+]
+
 FORBIDDEN_FEATURE_COLS = frozenset(
     {
         "row_id",
@@ -64,7 +70,7 @@ def compute_causal_features(
     """Compute strictly causal features for every row in `df`.
 
     Causality guarantee:
-    - All rolling, lag, diff, and expanding calculations are computed per `asset_id`
+    - All rolling, lag, diff, EMA, and expanding calculations are computed per `asset_id`
       sorted strictly by `date` ascending, using ONLY observations at or before day `t`
       (no centered windows, no bfill, no future rows, no cross-asset normalization).
     - Raw `asset_id` is excluded from returned features to prevent overfitting to seen assets.
@@ -112,24 +118,32 @@ def compute_causal_features(
     new_cols["bearing_temp_over_load"] = new_cols["bearing_temp_over_ambient"] / load_clip10
     new_cols["winding_temp_over_load"] = new_cols["winding_temp_over_ambient"] / load_clip10
 
-    # Vibration spectrum ratios (same day t)
+    # Advanced load-normalized temperature/vibration deviations (Issue #5 requirement)
+    load_pct_safe = work["load_pct"].clip(lower=1.0)
+    new_cols["bearing_temp_load_norm"] = work["bearing_temp_mean_c"] / (load_pct_safe + 1.0)
+    new_cols["winding_temp_load_norm"] = work["winding_temp_mean_c"] / (load_pct_safe + 1.0)
+    new_cols["vibration_load_norm"] = work["vibration_mean_mm_s"] / (load_pct_safe + 1.0)
+
+    # Vibration spectrum harmonic interaction ratios (Issue #5 requirement)
     vib_mean_safe = work["vibration_mean_mm_s"].clip(lower=1e-3)
     new_cols["vib_1x_ratio"] = work["vibration_1x_mm_s"] / vib_mean_safe
     new_cols["vib_2x_ratio"] = work["vibration_2x_mm_s"] / vib_mean_safe
     new_cols["vib_high_ratio"] = work["vibration_high_mm_s"] / vib_mean_safe
     new_cols["vib_crest_proxy"] = work["vibration_max_mm_s"] / vib_mean_safe
+    new_cols["vib_harmonic_ratio"] = work["vibration_1x_mm_s"] / (work["vibration_2x_mm_s"] + 1e-5)
     new_cols["vib_2x_to_1x"] = work["vibration_2x_mm_s"] / work["vibration_1x_mm_s"].clip(lower=1e-3)
 
     # Pump hydraulic proxy
     new_cols["pressure_flow_ratio"] = work["pressure_bar"] / work["flow_m3_h"].clip(lower=1e-3)
 
-    # 2. Strictly causal per-asset rolling trends (7d, 14d), lags, and deviations from own history
+    # 2. Strictly causal per-asset rolling trends (7d, 14d), EMA (span=7, 14), lags, and wear velocity
     grp = work.groupby("asset_id", sort=False)
 
     new_cols["asset_obs_count"] = grp.cumcount() + 1
     prev_dsr = grp["days_since_repair"].shift(1)
     new_cols["days_since_repair_diff"] = work["days_since_repair"] - prev_dsr
     new_cols["recent_repair_flag"] = (work["days_since_repair"] <= 3).astype(float)
+    new_cols["cumulative_operating_hours"] = grp["operating_hours"].cumsum()
 
     for col in ROLLING_SENSORS:
         s_grp = grp[col]
@@ -146,10 +160,22 @@ def compute_causal_features(
             new_cols[f"{col}_roll{w}_std"] = r_std
             new_cols[f"{col}_dev_roll{w}"] = work[col] - r_mean
             new_cols[f"{col}_trend{w}"] = work[col] - s_grp.shift(w)
+            
+            # Rolling wear velocity (rate of change over window w)
+            shift_w = s_grp.shift(w)
+            days_span = float(w) # approx daily steps
+            new_cols[f"{col}_wear_velocity_{w}"] = (work[col] - shift_w) / days_span
+
+    # Exponential Moving Averages (EMA span=7 and span=14) for high-variance sensors (Issue #5 requirement)
+    for col in EMA_SENSORS:
+        s_grp = grp[col]
+        for span in (7, 14):
+            ema_val = s_grp.ewm(span=span, adjust=False, min_periods=1).mean().reset_index(level=0, drop=True)
+            new_cols[f"{col}_ema{span}"] = ema_val
+            new_cols[f"{col}_dev_ema{span}"] = work[col] - ema_val
 
     for col in ["bearing_temp_over_ambient", "winding_temp_over_ambient", "coupling_temp_over_ambient"]:
         s_temp = new_cols[col]
-        # Group s_temp by asset_id
         temp_grp = s_temp.groupby(work["asset_id"], sort=False)
         for w in windows:
             r_mean = temp_grp.rolling(window=w, min_periods=1).mean().reset_index(level=0, drop=True)
