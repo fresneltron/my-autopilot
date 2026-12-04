@@ -19,6 +19,7 @@ from tools import (
     run_python_script,
     run_tests_tool,
     write_file,
+    replace_in_file,
 )
 
 PRIMARY_MODEL = os.environ.get("GEMINI_MODEL", "gemini-4-hydrogen")
@@ -49,6 +50,7 @@ HACKATHON_CONTEXT = (
     "- predictions.csv must pass validate.py and beat baseline in evaluate.py.\n"
     "- Never commit files larger than 25 MB.\n"
     "- EFFICIENCY RULE: Call multiple `read_file` calls in parallel in a SINGLE turn to save API quota."
+    "- NEVER create temporary patch/debug scripts like fix_*.py or debug_*.py; edit files directly with `replace_in_file` or `write_file`."
 )
 
 
@@ -174,6 +176,11 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> str:
             if not path or "content" not in args:
                 return "Error: missing required arguments 'path' and 'content'."
             return write_file(path, args["content"])
+        if name == "replace_in_file":
+            path = args.get("path") or args.get("file_path")
+            if not path or "old_text" not in args or "new_text" not in args:
+                return "Error: missing required arguments 'path', 'old_text', 'new_text'."
+            return replace_in_file(path, args["old_text"], args["new_text"])
         if name == "delete_file":
             path = args.get("path") or args.get("file_path")
             if not path:
