@@ -3,7 +3,7 @@ import subprocess
 import sys
 import time
 from typing import Any
-
+from pathlib import Path
 from google import genai
 from google.genai import errors, types
 
@@ -58,6 +58,15 @@ def run_git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         text=True,
         check=check,
     )
+
+def _load_tz_text() -> str:
+    tz_path = Path("TZ.md")
+    if tz_path.is_file():
+        return tz_path.read_text(encoding="utf-8", errors="replace")[:12000]
+    res = run_git("show", "origin/main:TZ.md", check=False)
+    if res.returncode == 0 and res.stdout.strip():
+        return res.stdout[:12000]
+    return ""
 
 
 def _extract_text(resp: types.GenerateContentResponse) -> str:
@@ -204,7 +213,9 @@ def run_evaluator(rotator: ModelRotator, gh: GitHubClient) -> None:
     print("[Evaluator] No open issues found. Analyzing repository & metrics...")
     prepare_dev_branch()
     repo_files = list_files(".")
-
+    tz_text = _load_tz_text()
+    tz_block = f"\n\nFull Technical Specification (TZ.md):\n```\n{tz_text}\n```\n" if tz_text else ""
+    
     system_instruction = (
         "You are an autonomous Kaggle Grandmaster & Principal ML Engineer (Evaluator/Critic).\n"
         f"{HACKATHON_CONTEXT}\n\n"
@@ -224,6 +235,15 @@ def run_evaluator(rotator: ModelRotator, gh: GitHubClient) -> None:
                     )
                 )
             ],
+            types.Part.from_text(
+                    text=(
+                        f"Repository files:\n```\n{repo_files}\n```\n"
+                        f"{tz_block}\n"
+                        "Audit the current solution on branch autopilot-dev against ALL requirements, "
+                        "hints, metrics (Average Precision & Macro-F1), and demo criteria in TZ.md. "
+                        "Propose ONE highest-impact improvement as a GitHub Issue."
+                    )
+                )
         )
     ]
 
