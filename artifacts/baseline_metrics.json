@@ -1,0 +1,45 @@
+{
+  "split": {
+    "cutoff_date": "2026-07-20",
+    "train_rows": 38400,
+    "val_rows": 12000,
+    "n_seen_assets": 192,
+    "n_unseen_assets": 48
+  },
+  "baseline_full_train": {
+    "ap": 0.7162608380711745,
+    "macro_f1": 0.564870729810596,
+    "n_rows": 60000,
+    "n_faulty": 1265,
+    "per_class_f1": {
+      "bearing_wear": 0.7940630797773655,
+      "imbalance": 0.9067524115755627,
+      "misalignment": 0.8739130434782608,
+      "winding_overheat": 0.5079365079365079,
+      "lubrication_loss": 0.0,
+      "overload": 0.17721518987341772,
+      "cavitation": 0.6942148760330579
+    }
+  },
+  "baseline_val": {
+    "ap": 0.7747343643097706,
+    "macro_f1": 0.6192923966652734,
+    "n_rows": 12000,
+    "n_faulty": 267,
+    "per_class_f1": {
+      "bearing_wear": 0.7868852459016393,
+      "imbalance": 0.9259259259259259,
+      "misalignment": 0.821917808219178,
+      "winding_overheat": 0.65625,
+      "lubrication_loss": 0.0,
+      "overload": 0.5,
+      "cavitation": 0.6440677966101694
+    },
+    "seen_ap": 0.7878998024001815,
+    "seen_macro_f1": 0.6267820450305926,
+    "seen_faulty": 224,
+    "unseen_ap": 0.7132231288505809,
+    "unseen_macro_f1": 0.3865265169612996,
+    "unseen_faulty": 43
+  }
+}
