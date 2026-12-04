@@ -2,8 +2,9 @@ import os
 import subprocess
 import sys
 import time
-from typing import Any
 from pathlib import Path
+from typing import Any
+
 from google import genai
 from google.genai import errors, types
 
@@ -58,6 +59,7 @@ def run_git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
         text=True,
         check=check,
     )
+
 
 def _load_tz_text() -> str:
     tz_path = Path("TZ.md")
@@ -215,35 +217,25 @@ def run_evaluator(rotator: ModelRotator, gh: GitHubClient) -> None:
     repo_files = list_files(".")
     tz_text = _load_tz_text()
     tz_block = f"\n\nFull Technical Specification (TZ.md):\n```\n{tz_text}\n```\n" if tz_text else ""
-    
+
     system_instruction = (
         "You are an autonomous Kaggle Grandmaster & Principal ML Engineer (Evaluator/Critic).\n"
         f"{HACKATHON_CONTEXT}\n\n"
         "Inspect key files in parallel (read_file) and optionally run evaluate.py via run_python "
-        "to check current validation metrics. Then propose ONE concrete, high-impact improvement "
-        "via `propose_issue`."
+        "to check current validation metrics. Audit the project against TZ.md and propose ONE "
+        "concrete, high-impact improvement via `propose_issue`."
+    )
+    prompt_text = (
+        f"Repository files:\n```\n{repo_files}\n```\n"
+        f"{tz_block}\n"
+        "Audit the current solution on branch autopilot-dev against ALL requirements, "
+        "hints, metrics (Average Precision & Macro-F1), and demo criteria in TZ.md. "
+        "Propose ONE highest-impact improvement as a GitHub Issue."
     )
     contents: list[types.Content] = [
         types.Content(
             role="user",
-            parts=[
-                types.Part.from_text(
-                    text=(
-                        f"Repository files:\n```\n{repo_files}\n```\n\n"
-                        "Inspect the current solution on branch autopilot-dev and propose ONE "
-                        "high-impact ML or demo improvement as a GitHub Issue."
-                    )
-                )
-            ],
-            types.Part.from_text(
-                    text=(
-                        f"Repository files:\n```\n{repo_files}\n```\n"
-                        f"{tz_block}\n"
-                        "Audit the current solution on branch autopilot-dev against ALL requirements, "
-                        "hints, metrics (Average Precision & Macro-F1), and demo criteria in TZ.md. "
-                        "Propose ONE highest-impact improvement as a GitHub Issue."
-                    )
-                )
+            parts=[types.Part.from_text(text=prompt_text)],
         )
     ]
 
@@ -329,6 +321,8 @@ def run_coder(rotator: ModelRotator, gh: GitHubClient, issue: dict[str, Any]) ->
 
     base_commit = prepare_dev_branch()
     repo_files = list_files(".")
+    tz_text = _load_tz_text()
+    tz_block = f"\n\nReference TZ.md:\n```\n{tz_text}\n```\n" if tz_text else ""
 
     system_instruction = (
         "You are an autonomous Senior ML Engineer & Python Developer (Coder).\n"
@@ -340,19 +334,17 @@ def run_coder(rotator: ModelRotator, gh: GitHubClient, issue: dict[str, Any]) ->
         "4. Always verify with `run_tests` (pytest) before finishing."
     )
 
+    user_prompt = (
+        f"GitHub Issue #{issue_num}: {issue_title}\n\n"
+        f"Description:\n{issue_body}\n\n"
+        f"Current repository files:\n```\n{repo_files}\n```\n"
+        f"{tz_block}\n"
+        "Implement this step completely and verify with scripts and pytest."
+    )
     contents: list[types.Content] = [
         types.Content(
             role="user",
-            parts=[
-                types.Part.from_text(
-                    text=(
-                        f"GitHub Issue #{issue_num}: {issue_title}\n\n"
-                        f"Description:\n{issue_body}\n\n"
-                        f"Current repository files:\n```\n{repo_files}\n```\n\n"
-                        "Implement this step completely and verify with scripts and pytest."
-                    )
-                )
-            ],
+            parts=[types.Part.from_text(text=user_prompt)],
         )
     ]
 
@@ -364,18 +356,15 @@ def run_coder(rotator: ModelRotator, gh: GitHubClient, issue: dict[str, Any]) ->
     if not passed:
         for attempt in range(1, MAX_FIX_ATTEMPTS + 1):
             print(f"[Coder] Tests failed (code {exit_code}). Fix attempt {attempt}/{MAX_FIX_ATTEMPTS}...")
+            fix_prompt = (
+                f"Tests failed (attempt {attempt}/{MAX_FIX_ATTEMPTS}) with exit code {exit_code}.\n"
+                f"Pytest output:\n```\n{test_output}\n```\n"
+                "Analyze the failure, fix the code/tests using `write_file`, and verify."
+            )
             contents.append(
                 types.Content(
                     role="user",
-                    parts=[
-                        types.Part.from_text(
-                            text=(
-                                f"Tests failed (attempt {attempt}/{MAX_FIX_ATTEMPTS}) with exit code {exit_code}.\n"
-                                f"Pytest output:\n```\n{test_output}\n```\n"
-                                "Analyze the failure, fix the code/tests using `write_file`, and verify."
-                            )
-                        )
-                    ],
+                    parts=[types.Part.from_text(text=fix_prompt)],
                 )
             )
             summary = _run_coder_turns(rotator, contents, system_instruction, max_turns=10)
