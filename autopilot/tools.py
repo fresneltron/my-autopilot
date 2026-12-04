@@ -81,6 +81,27 @@ def write_file(path: str, content: str) -> str:
     return f"Successfully wrote {len(content)} chars to {path}."
 
 
+def replace_in_file(path: str, old_text: str, new_text: str) -> str:
+    try:
+        target = _safe_path(path, allow_protected=False)
+    except ValueError as e:
+        return f"Error: {e}"
+
+    if not target.is_file():
+        return f"Error: file '{path}' not found."
+
+    content = target.read_text(encoding="utf-8", errors="replace")
+    count = content.count(old_text)
+    if count == 0:
+        return f"Error: old_text not found in {path}. Read the file first and match exact text."
+    if count > 1:
+        return f"Error: old_text matches {count} places in {path}. Include more surrounding lines."
+
+    updated = content.replace(old_text, new_text, 1)
+    target.write_text(updated, encoding="utf-8")
+    return f"Successfully updated {path} (replaced 1 occurrence)."
+
+
 def delete_file(path: str) -> str:
     try:
         target = _safe_path(path, allow_protected=False)
@@ -182,8 +203,21 @@ CODER_DECLARATIONS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "replace_in_file",
+        "description": "Edit an existing file by replacing an exact unique block of text (preferred for small/medium edits).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "Relative file path."},
+                "old_text": {"type": "string", "description": "Exact existing text block to replace."},
+                "new_text": {"type": "string", "description": "Replacement text block."},
+            },
+            "required": ["path", "old_text", "new_text"],
+        },
+    },
+    {
         "name": "write_file",
-        "description": "Create or overwrite a code, markdown, or output file in the repository.",
+        "description": "Create a new file or completely overwrite an existing file.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -231,7 +265,7 @@ CODER_DECLARATIONS: list[dict[str, Any]] = [
 EVALUATOR_DECLARATIONS: list[dict[str, Any]] = [
     CODER_DECLARATIONS[0],  # list_files
     CODER_DECLARATIONS[1],  # read_file
-    CODER_DECLARATIONS[4],  # run_python (чтобы Критик мог проверить текущие метрики)
+    CODER_DECLARATIONS[5],  # run_python
     {
         "name": "propose_issue",
         "description": "Submit a concrete, actionable GitHub Issue to improve the ML solution, metrics, or demo.",
