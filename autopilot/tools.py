@@ -8,7 +8,7 @@ from typing import Any
 REPO_ROOT = Path.cwd().resolve()
 IGNORED_DIRS = {".git", "__pycache__", ".venv", "venv", "node_modules", ".pytest_cache"}
 PROTECTED_PREFIXES = (".git/", ".github/", "autopilot/", "baseline/")
-PROTECTED_FILENAMES = {"train.csv", "test.csv", "assets.csv", "validate.py", "evaluate.py"}
+PROTECTED_FILENAMES = {"train.csv", "test.csv", "assets.csv", "validate.py", "evaluate.py", "TZ.md"}
 
 
 def _safe_path(rel_path: str, allow_protected: bool = False) -> Path:
