@@ -177,10 +177,11 @@ def test_features_causality_on_real_sample(train_data: pd.DataFrame, assets_data
 
 
 def test_raw_asset_id_excluded(train_data: pd.DataFrame, assets_data: pd.DataFrame) -> None:
-    """Verify raw asset_id is never passed as a feature to prevent overfitting to assets."""
+    """Verify raw asset_id and workshop are never passed as features to prevent overfitting / NaN issues."""
     sample = train_data.head(50).copy()
     feats = compute_causal_features(sample, assets_data)
     assert "asset_id" not in feats.columns
+    assert "workshop" not in feats.columns
     assert "date" not in feats.columns
     assert "row_id" not in feats.columns
     assert "fault_7d" not in feats.columns

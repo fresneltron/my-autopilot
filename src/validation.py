@@ -256,11 +256,23 @@ def evaluate_predictions(
 
 
     if seen_mask is not None:
-        aligned_seen = seen_mask.reindex(labels_df.index).to_numpy().astype(bool)
+        if isinstance(seen_mask, pd.Series):
+            if seen_mask.index.equals(labels_df.index):
+                aligned_seen = seen_mask.to_numpy(dtype=bool)
+            elif len(seen_mask) == len(labels_df):
+                aligned_seen = np.asarray(seen_mask, dtype=bool)
+            else:
+                aligned_seen = seen_mask.reindex(labels_df.index).fillna(False).to_numpy(dtype=bool)
+        else:
+            aligned_seen = np.asarray(seen_mask, dtype=bool)
+
         for label, sub_mask in [("seen", aligned_seen), ("unseen", ~aligned_seen)]:
             sub_bin = y_bin.to_numpy() & sub_mask
             sub_all = sub_mask
-            if sub_all.sum() > 0 and sub_bin.sum() > 0:
+            n_sub_faulty = int(sub_bin.sum())
+            result[f"{label}_rows"] = int(sub_all.sum())
+            result[f"{label}_faulty"] = n_sub_faulty
+            if sub_all.sum() > 0 and n_sub_faulty > 0:
                 sub_ap = float(average_precision_score(y_bin[sub_all], merged.loc[sub_all, "risk_7d"]))
                 sub_f1 = float(f1_score(merged.loc[sub_bin, target_col], merged.loc[sub_bin, "fault_type"], labels=FAULT_CODES, average="macro", zero_division=0))
                 result[f"{label}_ap"] = sub_ap

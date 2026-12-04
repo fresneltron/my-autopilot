@@ -35,11 +35,13 @@
       "overload": 0.5,
       "cavitation": 0.6440677966101694
     },
+    "seen_rows": 9600,
+    "seen_faulty": 224,
     "seen_ap": 0.7878998024001815,
     "seen_macro_f1": 0.6267820450305926,
-    "seen_faulty": 224,
+    "unseen_rows": 2400,
+    "unseen_faulty": 43,
     "unseen_ap": 0.7132231288505809,
-    "unseen_macro_f1": 0.3865265169612996,
-    "unseen_faulty": 43
+    "unseen_macro_f1": 0.3865265169612996
   }
 }

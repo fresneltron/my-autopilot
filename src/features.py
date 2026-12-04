@@ -53,6 +53,7 @@ FORBIDDEN_FEATURE_COLS = frozenset(
     {
         "row_id",
         "asset_id",
+        "workshop",
         "date",
         "fault_7d",
         "commissioning_date",
@@ -194,7 +195,7 @@ def compute_causal_features(
         work["asset_type"], categories=["motor", "pump", "fan", "gearbox"]
     )
     work["workshop"] = pd.Categorical(
-        work["workshop"], categories=["Workshop_1", "Workshop_2", "Workshop_3", "Workshop_4"]
+        work["workshop"], categories=["Workshop_1", "Workshop_2", "Workshop_3", "Workshop_4", "Workshop_5"]
     )
 
     drop_cols = [c for c in work.columns if c in FORBIDDEN_FEATURE_COLS or c.startswith("_")]

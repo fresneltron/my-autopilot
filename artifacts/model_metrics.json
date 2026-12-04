@@ -1,20 +1,26 @@
 {
   "val_metrics": {
-    "ap": 0.9894707596098172,
-    "macro_f1": 0.98755704813571,
+    "ap": 0.9897536704434406,
+    "macro_f1": 0.9909584086799276,
     "n_rows": 12000,
     "n_faulty": 267,
     "per_class_f1": {
       "bearing_wear": 1.0,
       "imbalance": 1.0,
       "misalignment": 1.0,
-      "winding_overheat": 0.9761904761904762,
+      "winding_overheat": 1.0,
       "lubrication_loss": 0.9367088607594937,
       "overload": 1.0,
       "cavitation": 1.0
     },
-    "seen_ap": 0.9894707596098172,
-    "seen_macro_f1": 0.98755704813571
+    "seen_rows": 9600,
+    "seen_faulty": 224,
+    "seen_ap": 1.0,
+    "seen_macro_f1": 1.0,
+    "unseen_rows": 2400,
+    "unseen_faulty": 43,
+    "unseen_ap": 0.9380617552285574,
+    "unseen_macro_f1": 0.6666666666666666
   },
   "threshold": 0.4
 }
