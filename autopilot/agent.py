@@ -81,6 +81,7 @@ class ModelRotator:
             for idx in range(len(clients))
         ]
         self.active_pair: tuple[int, str] = self.pairs[0]
+        self.exhausted_pairs: set[tuple[int, str]] = set()
 
     @property
     def active_label(self) -> str:
@@ -97,7 +98,14 @@ class ModelRotator:
             system_instruction=system_instruction,
             tools=[types.Tool(function_declarations=declarations)],
         )
-        ordered = [self.active_pair] + [p for p in self.pairs if p != self.active_pair]
+        available = [p for p in self.pairs if p not in self.exhausted_pairs]
+        if not available:
+            available = self.pairs
+        ordered = (
+            [self.active_pair] + [p for p in available if p != self.active_pair]
+            if self.active_pair in available
+            else available
+        )
         last_exc: Exception | None = None
 
         for key_idx, model_name in ordered:
@@ -117,10 +125,11 @@ class ModelRotator:
                     msg = str(exc)
                     if exc.code == 404:
                         print(f"[LLM] {model_name} unavailable (404), switching...")
+                        self.exhausted_pairs.add((key_idx, model_name))
                         break
-                    # Если дневной лимит исчерпан (PerDay), не тратим время на ожидание — сразу меняем модель/ключ
                     if exc.code == 429 and ("PerDay" in msg or "limit: 20" in msg):
                         print(f"[LLM] {model_name} (key #{key_idx + 1}) daily quota exhausted, switching...")
+                        self.exhausted_pairs.add((key_idx, model_name))
                         break
                     if exc.code in (429, 500, 503):
                         if attempt == 0:
@@ -137,23 +146,38 @@ class ModelRotator:
 
 
 def _dispatch_tool(name: str, args: dict[str, Any]) -> str:
-    if name == "list_files":
-        return list_files(args.get("directory", "."))
-    if name == "read_file":
-        return read_file(
-            args["path"],
-            int(args.get("start_line", 1)),
-            int(args.get("end_line", 800)),
-        )
-    if name == "write_file":
-        return write_file(args["path"], args["content"])
-    if name == "delete_file":
-        return delete_file(args["path"])
-    if name == "run_python":
-        return run_python_script(args["script"], args.get("args", ""))
-    if name == "run_tests":
-        return run_tests_tool(args.get("args", ""))
-    return f"Error: unknown tool '{name}'"
+    try:
+        if name == "list_files":
+            return list_files(args.get("directory", "."))
+        if name == "read_file":
+            path = args.get("path") or args.get("file_path") or args.get("file")
+            if not path:
+                return "Error: missing required argument 'path'."
+            return read_file(
+                path,
+                int(args.get("start_line", 1)),
+                int(args.get("end_line", 800)),
+            )
+        if name == "write_file":
+            path = args.get("path") or args.get("file_path")
+            if not path or "content" not in args:
+                return "Error: missing required arguments 'path' and 'content'."
+            return write_file(path, args["content"])
+        if name == "delete_file":
+            path = args.get("path") or args.get("file_path")
+            if not path:
+                return "Error: missing required argument 'path'."
+            return delete_file(path)
+        if name == "run_python":
+            script = args.get("script") or args.get("path") or args.get("file")
+            if not script:
+                return "Error: missing required argument 'script' (e.g. 'train.py')."
+            return run_python_script(script, args.get("args", ""))
+        if name == "run_tests":
+            return run_tests_tool(args.get("args", ""))
+        return f"Error: unknown tool '{name}'"
+    except Exception as exc:
+        return f"Error executing tool '{name}': {exc}"
 
 
 def prepare_dev_branch() -> str:
