@@ -27,12 +27,12 @@ CANDIDATE_MODELS = list(
             PRIMARY_MODEL,
             "gemini-4-hydrogen",
             "gemini-3.8-flash",
-            "gemini-4-argon",
+            "gemini-3.5-flash-lite",
+            "gemini-3.1-flash-lite",
             "gemini-flash-latest",
         ]
     )
 )
-ACTIVE_MODEL = CANDIDATE_MODELS[0]
 
 DEV_BRANCH = "autopilot-dev"
 MAX_FIX_ATTEMPTS = 3
@@ -46,7 +46,8 @@ HACKATHON_CONTEXT = (
     "- Use rolling trends (7d, 14d), deviations relative to load and ambient temperature, and 'days since last repair'.\n"
     "- Inference & demo explanations (RU + KK) must run 100% locally with NO external API calls.\n"
     "- predictions.csv must pass validate.py and beat baseline in evaluate.py.\n"
-    "- Never commit files larger than 25 MB."
+    "- Never commit files larger than 25 MB.\n"
+    "- EFFICIENCY RULE: Call multiple `read_file` calls in parallel in a SINGLE turn to save API quota."
 )
 
 
@@ -59,50 +60,80 @@ def run_git(*args: str, check: bool = True) -> subprocess.CompletedProcess[str]:
     )
 
 
-def call_llm(
-    client: genai.Client,
-    contents: list[types.Content],
-    system_instruction: str,
-    declarations: list[dict[str, Any]],
-) -> types.GenerateContentResponse:
-    """Вызов Gemini с авто-переключением на запасные модели при 503/429."""
-    global ACTIVE_MODEL
-    config = types.GenerateContentConfig(
-        system_instruction=system_instruction,
-        tools=[types.Tool(function_declarations=declarations)],
-    )
+def _extract_text(resp: types.GenerateContentResponse) -> str:
+    if not resp.candidates or not resp.candidates[0].content:
+        return ""
+    parts = resp.candidates[0].content.parts or []
+    texts = [
+        p.text
+        for p in parts
+        if getattr(p, "text", None) and not getattr(p, "thought", False)
+    ]
+    return "\n".join(texts)
 
-    models_to_try = [ACTIVE_MODEL] + [m for m in CANDIDATE_MODELS if m != ACTIVE_MODEL]
-    last_exc: Exception | None = None
 
-    for model_name in models_to_try:
-        delay = 5
-        for attempt in range(3):
-            try:
-                resp = client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=config,
-                )
-                ACTIVE_MODEL = model_name
-                return resp
-            except errors.APIError as exc:
-                last_exc = exc
-                if exc.code == 404:
-                    print(f"[LLM] Model {model_name} unavailable (404), trying next...")
-                    break
-                if exc.code in (429, 500, 503):
-                    if attempt < 2:
-                        print(f"[LLM] {model_name} error ({exc.code}), retrying in {delay}s...")
-                        time.sleep(delay)
-                        delay *= 2
+class ModelRotator:
+    def __init__(self, clients: list[genai.Client]) -> None:
+        self.clients = clients
+        self.pairs: list[tuple[int, str]] = [
+            (idx, model)
+            for model in CANDIDATE_MODELS
+            for idx in range(len(clients))
+        ]
+        self.active_pair: tuple[int, str] = self.pairs[0]
+
+    @property
+    def active_label(self) -> str:
+        idx, model = self.active_pair
+        return f"{model} (key #{idx + 1})" if len(self.clients) > 1 else model
+
+    def generate(
+        self,
+        contents: list[types.Content],
+        system_instruction: str,
+        declarations: list[dict[str, Any]],
+    ) -> types.GenerateContentResponse:
+        config = types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            tools=[types.Tool(function_declarations=declarations)],
+        )
+        ordered = [self.active_pair] + [p for p in self.pairs if p != self.active_pair]
+        last_exc: Exception | None = None
+
+        for key_idx, model_name in ordered:
+            client = self.clients[key_idx]
+            delay = 5
+            for attempt in range(2):
+                try:
+                    resp = client.models.generate_content(
+                        model=model_name,
+                        contents=contents,
+                        config=config,
+                    )
+                    self.active_pair = (key_idx, model_name)
+                    return resp
+                except errors.APIError as exc:
+                    last_exc = exc
+                    msg = str(exc)
+                    if exc.code == 404:
+                        print(f"[LLM] {model_name} unavailable (404), switching...")
+                        break
+                    # Если дневной лимит исчерпан (PerDay), не тратим время на ожидание — сразу меняем модель/ключ
+                    if exc.code == 429 and ("PerDay" in msg or "limit: 20" in msg):
+                        print(f"[LLM] {model_name} (key #{key_idx + 1}) daily quota exhausted, switching...")
+                        break
+                    if exc.code in (429, 500, 503):
+                        if attempt == 0:
+                            print(f"[LLM] {model_name} busy ({exc.code}), retrying in {delay}s...")
+                            time.sleep(delay)
+                            delay *= 2
+                        else:
+                            print(f"[LLM] {model_name} still busy ({exc.code}), switching...")
                     else:
-                        print(f"[LLM] {model_name} still busy ({exc.code}), switching model...")
-                else:
-                    raise
+                        raise
 
-    assert last_exc is not None
-    raise last_exc
+        assert last_exc is not None
+        raise last_exc
 
 
 def _dispatch_tool(name: str, args: dict[str, Any]) -> str:
@@ -112,7 +143,7 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> str:
         return read_file(
             args["path"],
             int(args.get("start_line", 1)),
-            int(args.get("end_line", 400)),
+            int(args.get("end_line", 800)),
         )
     if name == "write_file":
         return write_file(args["path"], args["content"])
@@ -125,17 +156,37 @@ def _dispatch_tool(name: str, args: dict[str, Any]) -> str:
     return f"Error: unknown tool '{name}'"
 
 
-def run_evaluator(client: genai.Client, gh: GitHubClient) -> None:
+def prepare_dev_branch() -> str:
+    run_git("fetch", "origin")
+    remote_check = run_git(
+        "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{DEV_BRANCH}", check=False
+    )
+    if remote_check.returncode == 0:
+        run_git("checkout", "-f", "-B", DEV_BRANCH, f"origin/{DEV_BRANCH}")
+    else:
+        run_git("checkout", "-f", "-B", DEV_BRANCH)
+    base_commit = run_git("rev-parse", "HEAD").stdout.strip()
+    print(f"[Git] On branch {DEV_BRANCH} at {base_commit[:8]}")
+    return base_commit
+
+
+def rollback(base_commit: str) -> None:
+    print(f"[Git] Rolling back to {base_commit[:8]}...")
+    run_git("reset", "--hard", base_commit)
+    run_git("clean", "-fd")
+
+
+def run_evaluator(rotator: ModelRotator, gh: GitHubClient) -> None:
     print("[Evaluator] No open issues found. Analyzing repository & metrics...")
     prepare_dev_branch()
+    repo_files = list_files(".")
 
     system_instruction = (
         "You are an autonomous Kaggle Grandmaster & Principal ML Engineer (Evaluator/Critic).\n"
         f"{HACKATHON_CONTEXT}\n\n"
-        "Inspect the repository (list_files, read_file) and optionally run evaluate.py via run_python "
+        "Inspect key files in parallel (read_file) and optionally run evaluate.py via run_python "
         "to check current validation metrics. Then propose ONE concrete, high-impact improvement "
-        "(e.g. new lag/rolling/ratio features, class imbalance handling, probability calibration, "
-        "better bilingual RU+KZ engineer demo UX, or unit tests for leakage prevention) via `propose_issue`."
+        "via `propose_issue`."
     )
     contents: list[types.Content] = [
         types.Content(
@@ -143,6 +194,7 @@ def run_evaluator(client: genai.Client, gh: GitHubClient) -> None:
             parts=[
                 types.Part.from_text(
                     text=(
+                        f"Repository files:\n```\n{repo_files}\n```\n\n"
                         "Inspect the current solution on branch autopilot-dev and propose ONE "
                         "high-impact ML or demo improvement as a GitHub Issue."
                     )
@@ -151,8 +203,8 @@ def run_evaluator(client: genai.Client, gh: GitHubClient) -> None:
         )
     ]
 
-    for _ in range(12):
-        resp = call_llm(client, contents, system_instruction, EVALUATOR_DECLARATIONS)
+    for _ in range(10):
+        resp = rotator.generate(contents, system_instruction, EVALUATOR_DECLARATIONS)
         if not resp.candidates or not resp.candidates[0].content:
             break
 
@@ -188,41 +240,22 @@ def run_evaluator(client: genai.Client, gh: GitHubClient) -> None:
     print("[Evaluator] Finished without proposing an issue.")
 
 
-def prepare_dev_branch() -> str:
-    run_git("fetch", "origin")
-    remote_check = run_git(
-        "show-ref", "--verify", "--quiet", f"refs/remotes/origin/{DEV_BRANCH}", check=False
-    )
-    if remote_check.returncode == 0:
-        run_git("checkout", "-f", "-B", DEV_BRANCH, f"origin/{DEV_BRANCH}")
-    else:
-        run_git("checkout", "-f", "-B", DEV_BRANCH)
-    base_commit = run_git("rev-parse", "HEAD").stdout.strip()
-    print(f"[Git] On branch {DEV_BRANCH} at {base_commit[:8]}")
-    return base_commit
-
-
-def rollback(base_commit: str) -> None:
-    print(f"[Git] Rolling back to {base_commit[:8]}...")
-    run_git("reset", "--hard", base_commit)
-    run_git("clean", "-fd")
-
-
 def _run_coder_turns(
-    client: genai.Client,
+    rotator: ModelRotator,
     contents: list[types.Content],
     system_instruction: str,
     max_turns: int,
 ) -> str:
     last_text = ""
     for _ in range(max_turns):
-        resp = call_llm(client, contents, system_instruction, CODER_DECLARATIONS)
+        resp = rotator.generate(contents, system_instruction, CODER_DECLARATIONS)
         if not resp.candidates or not resp.candidates[0].content:
             break
 
         contents.append(resp.candidates[0].content)
-        if resp.text:
-            last_text = resp.text
+        extracted = _extract_text(resp)
+        if extracted:
+            last_text = extracted
 
         if not resp.function_calls:
             break
@@ -244,19 +277,20 @@ def _run_coder_turns(
     return last_text
 
 
-def run_coder(client: genai.Client, gh: GitHubClient, issue: dict[str, Any]) -> None:
+def run_coder(rotator: ModelRotator, gh: GitHubClient, issue: dict[str, Any]) -> None:
     issue_num = issue["number"]
     issue_title = issue["title"]
     issue_body = issue.get("body") or "(no description)"
     print(f"[Coder] Working on issue #{issue_num}: {issue_title}")
 
     base_commit = prepare_dev_branch()
+    repo_files = list_files(".")
 
     system_instruction = (
         "You are an autonomous Senior ML Engineer & Python Developer (Coder).\n"
         f"{HACKATHON_CONTEXT}\n\n"
         "Workflow:\n"
-        "1. Inspect files with `list_files` and `read_file` first (check CSV headers, baseline/, evaluate.py, validate.py).\n"
+        "1. Read needed files in parallel in 1-2 turns using `read_file` (use end_line=800).\n"
         "2. Implement clean, modular code using `write_file`.\n"
         "3. Run training/validation scripts via `run_python` and write unit tests.\n"
         "4. Always verify with `run_tests` (pytest) before finishing."
@@ -270,6 +304,7 @@ def run_coder(client: genai.Client, gh: GitHubClient, issue: dict[str, Any]) -> 
                     text=(
                         f"GitHub Issue #{issue_num}: {issue_title}\n\n"
                         f"Description:\n{issue_body}\n\n"
+                        f"Current repository files:\n```\n{repo_files}\n```\n\n"
                         "Implement this step completely and verify with scripts and pytest."
                     )
                 )
@@ -277,7 +312,7 @@ def run_coder(client: genai.Client, gh: GitHubClient, issue: dict[str, Any]) -> 
         )
     ]
 
-    summary = _run_coder_turns(client, contents, system_instruction, max_turns=20)
+    summary = _run_coder_turns(rotator, contents, system_instruction, max_turns=20)
 
     exit_code, test_output = execute_pytest("-q")
     passed = exit_code in (0, 5)
@@ -299,7 +334,7 @@ def run_coder(client: genai.Client, gh: GitHubClient, issue: dict[str, Any]) -> 
                     ],
                 )
             )
-            summary = _run_coder_turns(client, contents, system_instruction, max_turns=10)
+            summary = _run_coder_turns(rotator, contents, system_instruction, max_turns=10)
             exit_code, test_output = execute_pytest("-q")
             if exit_code in (0, 5):
                 passed = True
@@ -324,10 +359,7 @@ def run_coder(client: genai.Client, gh: GitHubClient, issue: dict[str, Any]) -> 
     if not status:
         gh.comment_issue(
             issue_num,
-            (
-                "### ℹ️ Изменения не внесены\n\n"
-                f"{summary}"
-            ),
+            f"### ℹ️ Изменения не внесены\n\n{summary}",
         )
         print(f"[Coder] No changes produced for issue #{issue_num}.")
         return
@@ -345,7 +377,7 @@ def run_coder(client: genai.Client, gh: GitHubClient, issue: dict[str, Any]) -> 
             f"### ✅ Задача выполнена автономным агентом\n\n"
             f"- **Ветка:** `{DEV_BRANCH}`\n"
             f"- **Коммит:** `{commit_sha}`\n"
-            f"- **Модель:** `{ACTIVE_MODEL}`\n\n"
+            f"- **Модель:** `{rotator.active_label}`\n\n"
             f"**Изменённые файлы:**\n```text\n{changed_files}\n```\n\n"
             f"**Результат тестов (`pytest` exit code {exit_code}):**\n"
             f"```text\n{test_output}\n```\n\n"
@@ -357,21 +389,23 @@ def run_coder(client: genai.Client, gh: GitHubClient, issue: dict[str, Any]) -> 
 
 
 def main() -> None:
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        raise RuntimeError("GEMINI_API_KEY environment variable is not set.")
+    raw_keys = os.environ.get("GEMINI_API_KEYS") or os.environ.get("GEMINI_API_KEY") or ""
+    keys = [k.strip() for k in raw_keys.split(",") if k.strip()]
+    if not keys:
+        raise RuntimeError("GEMINI_API_KEY (or GEMINI_API_KEYS) environment variable is not set.")
 
-    client = genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(api_version="v1beta"),
-    )
+    clients = [
+        genai.Client(api_key=k, http_options=types.HttpOptions(api_version="v1beta"))
+        for k in keys
+    ]
+    rotator = ModelRotator(clients)
     gh = GitHubClient()
 
     open_issues = gh.get_open_issues()
     if not open_issues:
-        run_evaluator(client, gh)
+        run_evaluator(rotator, gh)
     else:
-        run_coder(client, gh, open_issues[0])
+        run_coder(rotator, gh, open_issues[0])
 
 
 if __name__ == "__main__":
