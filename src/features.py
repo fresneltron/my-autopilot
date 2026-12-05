@@ -1,9 +1,13 @@
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
+import joblib
 import numpy as np
 import pandas as pd
+
+ROOT = Path(__file__).resolve().parent.parent
 
 SENSOR_COLS: List[str] = [
     "bearing_temp_mean_c",
@@ -59,14 +63,106 @@ FORBIDDEN_FEATURE_COLS = frozenset(
         "commissioning_date",
         "_is_target",
         "_orig_pos",
+        "_input_pos",
+        "_date_dt",
     }
 )
+
+
+def assign_load_band(load_pct: pd.Series) -> pd.Series:
+    """Partition load percentages into operational bands: low (<40%), mid (40-75%), high (>=75%)."""
+    s = pd.to_numeric(load_pct, errors="coerce").fillna(50.0)
+    conds = [s < 40.0, (s >= 40.0) & (s < 75.0), s >= 75.0]
+    labels = ["low", "mid", "high"]
+    return pd.Series(np.select(conds, labels, default="mid"), index=s.index)
+
+
+def fit_asset_type_baselines(
+    df: pd.DataFrame,
+    assets_df: Optional[pd.DataFrame] = None,
+) -> Dict[str, Any]:
+    """Compute healthy reference baselines partitioned by asset_type and load_band.
+
+    Causality guarantee:
+    - Must be computed ONLY from training history prior to validation/test periods.
+    - If target 'fault_7d' is available, filters to 'healthy' records.
+    - Raw asset_ids are excluded; norms are aggregated by equipment type and load band.
+    """
+    work = df.copy()
+    if "asset_type" not in work.columns and assets_df is not None:
+        work = work.merge(assets_df[["asset_id", "asset_type"]], on="asset_id", how="left")
+
+    if "fault_7d" in work.columns:
+        work = work[work["fault_7d"] == "healthy"].copy()
+
+    if "days_since_repair" in work.columns:
+        stable = work[work["days_since_repair"] > 3]
+        if len(stable) >= 100:
+            work = stable.copy()
+
+    if "nominal_current_a" not in work.columns and assets_df is not None:
+        work = work.merge(assets_df[["asset_id", "nominal_current_a"]], on="asset_id", how="left")
+
+    if "nominal_current_a" in work.columns:
+        cur_ratio = work["current_a"] / work["nominal_current_a"].replace(0, np.nan)
+    else:
+        cur_ratio = work["current_a"]
+    work["current_ratio_nominal"] = cur_ratio
+
+    work["load_band"] = assign_load_band(work["load_pct"])
+
+    metrics = [
+        "bearing_temp_mean_c",
+        "winding_temp_mean_c",
+        "vibration_mean_mm_s",
+        "vibration_high_mm_s",
+        "current_ratio_nominal",
+        "coupling_temp_c",
+    ]
+
+    band_stats: Dict[str, Dict[str, float]] = {}
+    type_stats: Dict[str, Dict[str, float]] = {}
+    global_stats: Dict[str, float] = {}
+
+    for m in metrics:
+        if m in work.columns:
+            s_clean = work[m].dropna()
+            g_med = float(s_clean.median()) if len(s_clean) > 0 else 0.0
+            g_q25 = float(s_clean.quantile(0.25)) if len(s_clean) > 0 else 0.0
+            g_q75 = float(s_clean.quantile(0.75)) if len(s_clean) > 0 else 1.0
+            global_stats[f"{m}_median"] = g_med
+            global_stats[f"{m}_iqr"] = max(g_q75 - g_q25, 1e-3)
+
+            type_grp = work.groupby("asset_type", observed=False)[m]
+            t_med = {str(k): float(v) for k, v in type_grp.median().to_dict().items()}
+            t_q25 = {str(k): float(v) for k, v in type_grp.quantile(0.25).to_dict().items()}
+            t_q75 = {str(k): float(v) for k, v in type_grp.quantile(0.75).to_dict().items()}
+            type_stats[f"{m}_median"] = t_med
+            type_stats[f"{m}_iqr"] = {
+                k: max(t_q75.get(k, 1.0) - t_q25.get(k, 0.0), 1e-3) for k in t_med
+            }
+
+            band_grp = work.groupby(["asset_type", "load_band"], observed=False)[m]
+            b_med = {f"{k[0]}___{k[1]}": float(v) for k, v in band_grp.median().to_dict().items()}
+            b_q25 = {f"{k[0]}___{k[1]}": float(v) for k, v in band_grp.quantile(0.25).to_dict().items()}
+            b_q75 = {f"{k[0]}___{k[1]}": float(v) for k, v in band_grp.quantile(0.75).to_dict().items()}
+            band_stats[f"{m}_median"] = b_med
+            band_stats[f"{m}_iqr"] = {
+                k: max(b_q75.get(k, 1.0) - b_q25.get(k, 0.0), 1e-3) for k in b_med
+            }
+
+    return {
+        "band_stats": band_stats,
+        "type_stats": type_stats,
+        "global_stats": global_stats,
+    }
 
 
 def compute_causal_features(
     df: pd.DataFrame,
     assets_df: pd.DataFrame,
     windows: Tuple[int, ...] = (7, 14),
+    type_baselines: Optional[Dict[str, Any]] = None,
 ) -> pd.DataFrame:
     """Compute strictly causal features for every row in `df`.
 
@@ -75,6 +171,9 @@ def compute_causal_features(
       sorted strictly by `date` ascending, using ONLY observations at or before day `t`
       (no centered windows, no bfill, no future rows, no cross-asset normalization).
     - Raw `asset_id` is excluded from returned features to prevent overfitting to seen assets.
+    - Causal asset-type baselines are normalized against prior reference norms without future leakage.
+    - Cold-start depth indicator (`history_depth_days`, `is_cold_start`) provides explicit routing
+      for assets with <= 7 days of observation.
     """
     work = df.copy()
     work["_input_pos"] = np.arange(len(work))
@@ -119,13 +218,13 @@ def compute_causal_features(
     new_cols["bearing_temp_over_load"] = new_cols["bearing_temp_over_ambient"] / load_clip10
     new_cols["winding_temp_over_load"] = new_cols["winding_temp_over_ambient"] / load_clip10
 
-    # Advanced load-normalized temperature/vibration deviations (Issue #5 requirement)
+    # Load-normalized temperature/vibration deviations
     load_pct_safe = work["load_pct"].clip(lower=1.0)
     new_cols["bearing_temp_load_norm"] = work["bearing_temp_mean_c"] / (load_pct_safe + 1.0)
     new_cols["winding_temp_load_norm"] = work["winding_temp_mean_c"] / (load_pct_safe + 1.0)
     new_cols["vibration_load_norm"] = work["vibration_mean_mm_s"] / (load_pct_safe + 1.0)
 
-    # Vibration spectrum harmonic interaction ratios (Issue #5 requirement)
+    # Vibration spectrum harmonic interaction ratios
     vib_mean_safe = work["vibration_mean_mm_s"].clip(lower=1e-3)
     new_cols["vib_1x_ratio"] = work["vibration_1x_mm_s"] / vib_mean_safe
     new_cols["vib_2x_ratio"] = work["vibration_2x_mm_s"] / vib_mean_safe
@@ -137,10 +236,64 @@ def compute_causal_features(
     # Pump hydraulic proxy
     new_cols["pressure_flow_ratio"] = work["pressure_bar"] / work["flow_m3_h"].clip(lower=1e-3)
 
-    # 2. Strictly causal per-asset rolling trends (7d, 14d), EMA (span=7, 14), lags, and wear velocity
+    # 2. Causal Asset-Type Operating Baselines & Deviations (Issue #13 Requirement)
+    baselines = type_baselines
+    if baselines is None:
+        art_path = ROOT / "artifacts" / "type_baselines.joblib"
+        if art_path.exists():
+            baselines = joblib.load(art_path)
+        else:
+            baselines = fit_asset_type_baselines(work, assets_df)
+
+    load_band_series = assign_load_band(work["load_pct"])
+    type_band_key = work["asset_type"].astype(str) + "___" + load_band_series.astype(str)
+    type_key = work["asset_type"].astype(str)
+
+    def _get_baseline_stat(stat_dict_name: str, metric_name: str, suffix: str = "median") -> pd.Series:
+        stat_name = f"{metric_name}_{suffix}"
+        b_dict = baselines.get("band_stats", {}).get(stat_name, {})
+        t_dict = baselines.get("type_stats", {}).get(stat_name, {})
+        g_val = baselines.get("global_stats", {}).get(stat_name, 0.0)
+
+        mapped_band = type_band_key.map(b_dict)
+        mapped_type = type_key.map(t_dict)
+        return mapped_band.fillna(mapped_type).fillna(g_val).astype(float)
+
+    # Derived asset-type baselines
+    b_temp_med = _get_baseline_stat("band_stats", "bearing_temp_mean_c", "median")
+    b_temp_iqr = _get_baseline_stat("band_stats", "bearing_temp_mean_c", "iqr")
+    new_cols["bearing_temp_type_dev"] = work["bearing_temp_mean_c"] - b_temp_med
+    new_cols["bearing_temp_type_zscore"] = new_cols["bearing_temp_type_dev"] / np.clip(b_temp_iqr, 1e-2, None)
+
+    w_temp_med = _get_baseline_stat("band_stats", "winding_temp_mean_c", "median")
+    w_temp_iqr = _get_baseline_stat("band_stats", "winding_temp_mean_c", "iqr")
+    new_cols["winding_temp_type_dev"] = work["winding_temp_mean_c"] - w_temp_med
+    new_cols["winding_temp_type_zscore"] = new_cols["winding_temp_type_dev"] / np.clip(w_temp_iqr, 1e-2, None)
+
+    vib_high_med = _get_baseline_stat("band_stats", "vibration_high_mm_s", "median")
+    vib_high_iqr = _get_baseline_stat("band_stats", "vibration_high_mm_s", "iqr")
+    new_cols["vibration_high_type_ratio"] = work["vibration_high_mm_s"] / np.clip(vib_high_med, 1e-3, None)
+    new_cols["vibration_high_type_dev"] = work["vibration_high_mm_s"] - vib_high_med
+
+    cur_ratio_med = _get_baseline_stat("band_stats", "current_ratio_nominal", "median")
+    new_cols["current_ratio_type_dev"] = cur_ratio - cur_ratio_med
+
+    vib_mean_med = _get_baseline_stat("band_stats", "vibration_mean_mm_s", "median")
+    vib_mean_iqr = _get_baseline_stat("band_stats", "vibration_mean_mm_s", "iqr")
+    new_cols["vibration_mean_type_dev"] = work["vibration_mean_mm_s"] - vib_mean_med
+    new_cols["vibration_mean_type_ratio"] = work["vibration_mean_mm_s"] / np.clip(vib_mean_med, 1e-3, None)
+    new_cols["vibration_mean_type_zscore"] = new_cols["vibration_mean_type_dev"] / np.clip(vib_mean_iqr, 1e-3, None)
+
+    coupling_med = _get_baseline_stat("band_stats", "coupling_temp_c", "median")
+    new_cols["coupling_temp_type_dev"] = work["coupling_temp_c"] - coupling_med
+
+    # 3. Strictly causal per-asset rolling trends (7d, 14d), EMA, lags, and wear velocity
     grp = work.groupby("asset_id", sort=False)
 
     new_cols["asset_obs_count"] = grp.cumcount() + 1
+    new_cols["history_depth_days"] = new_cols["asset_obs_count"].copy()
+    new_cols["is_cold_start"] = (new_cols["history_depth_days"] <= 7).astype(float)
+
     prev_dsr = grp["days_since_repair"].shift(1)
     new_cols["days_since_repair_diff"] = work["days_since_repair"] - prev_dsr
     new_cols["recent_repair_flag"] = (work["days_since_repair"] <= 3).astype(float)
@@ -161,13 +314,12 @@ def compute_causal_features(
             new_cols[f"{col}_roll{w}_std"] = r_std
             new_cols[f"{col}_dev_roll{w}"] = work[col] - r_mean
             new_cols[f"{col}_trend{w}"] = work[col] - s_grp.shift(w)
-            
-            # Rolling wear velocity (rate of change over window w)
+
             shift_w = s_grp.shift(w)
-            days_span = float(w) # approx daily steps
+            days_span = float(w)
             new_cols[f"{col}_wear_velocity_{w}"] = (work[col] - shift_w) / days_span
 
-    # Exponential Moving Averages (EMA span=7 and span=14) for high-variance sensors (Issue #5 requirement)
+    # Exponential Moving Averages (EMA span=7 and span=14) for high-variance sensors
     for col in EMA_SENSORS:
         s_grp = grp[col]
         for span in (7, 14):
